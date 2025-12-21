@@ -11,6 +11,7 @@ import threading
 import queue
 import tempfile
 import warnings
+from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -603,6 +604,14 @@ class BulkSpeakerDialog(ctk.CTkToplevel):
             entry.pack(side="left", padx=10)
             self.rename_entries[speaker] = entry
         
+        rename_apply = ctk.CTkButton(
+            rename_frame,
+            text="✓ Apply Renames",
+            command=self._apply_renames,
+            width=160
+        )
+        rename_apply.pack(pady=12)
+        
         # Swap speakers section
         swap_frame = ctk.CTkFrame(frame)
         swap_frame.pack(fill="x", pady=10)
@@ -709,6 +718,7 @@ class BatchProcessWindow(ctk.CTkToplevel):
         self.message_queue = queue.Queue()
         self.file_widgets = []
         self.transcripts = {}
+        self.viewers = {}
         
         self._create_ui()
         self.after(150, self._process_queue)
@@ -863,6 +873,7 @@ class BatchProcessWindow(ctk.CTkToplevel):
             row = ctk.CTkFrame(self.list_frame, corner_radius=8)
             row.pack(fill="x", pady=5, padx=5)
             row.grid_columnconfigure(1, weight=1)
+            row.grid_columnconfigure(3, weight=0)
             
             filename = Path(item['path']).name
             label = ctk.CTkLabel(
@@ -892,6 +903,15 @@ class BatchProcessWindow(ctk.CTkToplevel):
             )
             msg_label.grid(row=2, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 8))
             
+            view_btn = ctk.CTkButton(
+                row,
+                text="View Transcript",
+                width=120,
+                state="normal" if item.get('segments') else "disabled",
+                command=lambda i=idx: self._open_viewer(i)
+            )
+            view_btn.grid(row=0, column=2, rowspan=3, padx=10, pady=8, sticky="e")
+            
             remove_btn = ctk.CTkButton(
                 row,
                 text="Remove",
@@ -901,13 +921,14 @@ class BatchProcessWindow(ctk.CTkToplevel):
                 state="disabled" if self.processing else "normal",
                 command=lambda i=idx: self._remove_file(i)
             )
-            remove_btn.grid(row=0, column=2, rowspan=3, padx=10, pady=8, sticky="e")
+            remove_btn.grid(row=0, column=3, rowspan=3, padx=10, pady=8, sticky="e")
             
             self.file_widgets.append({
                 'status_label': status_label,
                 'progress': progress,
                 'message_label': msg_label,
-                'remove_btn': remove_btn
+                'remove_btn': remove_btn,
+                'view_btn': view_btn
             })
     
     def _remove_file(self, index):
@@ -916,6 +937,12 @@ class BatchProcessWindow(ctk.CTkToplevel):
         if 0 <= index < len(self.files):
             del self.files[index]
             self._render_files()
+            if index in self.viewers:
+                try:
+                    self.viewers[index].destroy()
+                except Exception:
+                    pass
+                del self.viewers[index]
     
     def _start_batch(self):
         if self.processing:
@@ -996,6 +1023,7 @@ class BatchProcessWindow(ctk.CTkToplevel):
                     widgets['status_label'].configure(text="✅ Done", text_color="#7de191")
                     widgets['progress'].set(1.0)
                     widgets['message_label'].configure(text="Finished successfully.")
+                    widgets['view_btn'].configure(state="normal")
                 
                 elif msg_type == "error" and idx is not None and idx < len(self.files):
                     self.files[idx]['status'] = "❌ Error"
@@ -1023,6 +1051,27 @@ class BatchProcessWindow(ctk.CTkToplevel):
             pass
         
         self.after(150, self._process_queue)
+    
+    def _open_viewer(self, index):
+        if index >= len(self.files):
+            return
+        file_item = self.files[index]
+        if not file_item.get('segments'):
+            messagebox.showwarning("Not Ready", "Transcript not available for this file yet.")
+            return
+        
+        # Reuse existing viewer if open
+        existing = self.viewers.get(index)
+        if existing and existing.winfo_exists():
+            existing.focus()
+            return
+        
+        def on_save(updated_segments):
+            self.files[index]['segments'] = updated_segments
+            self.file_widgets[index]['message_label'].configure(text="Speaker names updated.")
+        
+        viewer = BatchTranscriptViewer(self, file_item, on_save=on_save)
+        self.viewers[index] = viewer
     
     def _export_all(self):
         completed = [f for f in self.files if f.get('segments')]
@@ -1054,6 +1103,136 @@ class BatchProcessWindow(ctk.CTkToplevel):
             messagebox.showinfo("Export Complete", f"Exported {exported} transcript(s) to:\n{folder}")
         self.status_label.configure(text="Exports finished.")
 
+
+class BatchTranscriptViewer(ctk.CTkToplevel):
+    """Read-only transcript viewer with speaker rename for batch items"""
+    
+    def __init__(self, parent, file_item, on_save):
+        super().__init__(parent)
+        
+        self.title(f"Transcript: {Path(file_item['path']).name}")
+        self.geometry("900x650")
+        self.minsize(750, 500)
+        self.resizable(True, True)
+        self.transient(parent)
+        self.grab_set()
+        
+        self.file_item = file_item
+        self.on_save = on_save
+        self.segments = deepcopy(file_item['segments'])
+        
+        self._create_ui()
+    
+    def _create_ui(self):
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=20, pady=(20, 10))
+        header.grid_columnconfigure(1, weight=1)
+        
+        title = ctk.CTkLabel(
+            header,
+            text="Transcript Preview",
+            font=ctk.CTkFont(size=20, weight="bold")
+        )
+        title.grid(row=0, column=0, sticky="w")
+        
+        subtitle = ctk.CTkLabel(
+            header,
+            text="View the transcript for this batch item. Use Edit Speakers to rename across this file.",
+            font=ctk.CTkFont(size=12),
+            text_color="gray"
+        )
+        subtitle.grid(row=1, column=0, sticky="w", pady=(5, 0))
+        
+        controls = ctk.CTkFrame(header, fg_color="transparent")
+        controls.grid(row=0, column=1, rowspan=2, sticky="e")
+        
+        edit_btn = ctk.CTkButton(
+            controls,
+            text="✏️  Edit Speakers",
+            command=self._bulk_edit,
+            width=150
+        )
+        edit_btn.pack(side="left", padx=5)
+        
+        close_btn = ctk.CTkButton(
+            controls,
+            text="Close",
+            command=self.destroy,
+            width=90,
+            fg_color="gray"
+        )
+        close_btn.pack(side="left", padx=5)
+        
+        self.list_frame = ctk.CTkScrollableFrame(self, label_text="Transcript Segments")
+        self.list_frame.grid(row=1, column=0, sticky="nsew", padx=20, pady=(0, 20))
+        self.list_frame.grid_columnconfigure(0, weight=1)
+        
+        self.status_label = ctk.CTkLabel(
+            self,
+            text="Ready.",
+            font=ctk.CTkFont(size=12),
+            text_color="gray"
+        )
+        self.status_label.grid(row=2, column=0, sticky="w", padx=20, pady=(0, 15))
+        
+        self._render_segments()
+    
+    def _render_segments(self):
+        for widget in self.list_frame.winfo_children():
+            widget.destroy()
+        
+        for seg in self.segments:
+            row = ctk.CTkFrame(self.list_frame, fg_color="#222222", corner_radius=8)
+            row.pack(fill="x", pady=3, padx=5)
+            row.grid_columnconfigure(0, weight=1)
+            
+            time_str = str(timedelta(seconds=int(seg['start']))).zfill(8)
+            header = ctk.CTkLabel(
+                row,
+                text=f"[{seg['speaker']}] {time_str}",
+                font=ctk.CTkFont(size=13, weight="bold"),
+                text_color="#7eb8ff"
+            )
+            header.pack(anchor="w", padx=10, pady=(8, 0))
+            
+            text_label = ctk.CTkLabel(
+                row,
+                text=seg['text'],
+                font=ctk.CTkFont(size=13),
+                wraplength=800,
+                justify="left"
+            )
+            text_label.pack(anchor="w", padx=10, pady=(2, 8))
+    
+    def _bulk_edit(self):
+        speakers = sorted(set(seg['speaker'] for seg in self.segments))
+        dialog = BulkSpeakerDialog(self, speakers)
+        self.wait_window(dialog)
+        
+        if not dialog.result:
+            return
+        
+        action, data = dialog.result
+        if action == 'rename':
+            for seg in self.segments:
+                if seg['speaker'] in data:
+                    seg['speaker'] = data[seg['speaker']]
+            self._render_segments()
+            self.status_label.configure(text="Speaker names updated for this transcript.", text_color="#7de191")
+            self.on_save(self.segments)
+        elif action == 'swap':
+            speaker_a, speaker_b = data
+            for seg in self.segments:
+                if seg['speaker'] == speaker_a:
+                    seg['speaker'] = speaker_b
+                elif seg['speaker'] == speaker_b:
+                    seg['speaker'] = speaker_a
+            self._render_segments()
+            self.status_label.configure(text=f"Swapped {speaker_a} ↔ {speaker_b}.", text_color="#7de191")
+            self.on_save(self.segments)
 class TranscriptionApp(ctk.CTk):
     """Main application window"""
     
