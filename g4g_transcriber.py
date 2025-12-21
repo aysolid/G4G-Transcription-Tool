@@ -11,6 +11,7 @@ import threading
 import queue
 import tempfile
 import warnings
+from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -51,6 +52,74 @@ def load_config():
 def save_config(config):
     with open(CONFIG_PATH, 'w') as f:
         json.dump(config, f)
+
+
+def export_segments_to_txt(filepath, segments, source_file):
+    """Export transcript segments to plain text"""
+    with open(filepath, 'w', encoding='utf-8') as f:
+        filename = Path(source_file).name
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        
+        f.write(f"TRANSCRIPT: {filename}\n")
+        f.write(f"Generated: {timestamp}\n")
+        f.write("=" * 70 + "\n\n")
+        
+        for seg in segments:
+            time_str = str(timedelta(seconds=int(seg['start']))).zfill(8)
+            f.write(f"[{seg['speaker']}] {time_str}  {seg['text']}\n\n")
+
+
+def export_segments_to_docx(filepath, segments, source_file):
+    """Export transcript segments to a Word document"""
+    from docx import Document
+    from docx.shared import Pt
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    
+    doc = Document()
+    
+    # Title
+    title = doc.add_heading('Interview Transcript', 0)
+    title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    title.runs[0].font.size = Pt(22)
+    
+    # Metadata
+    filename = Path(source_file).name
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    
+    meta = doc.add_paragraph()
+    meta.add_run(f"Source File: ").bold = True
+    meta.add_run(f"{filename}\n")
+    meta.add_run(f"Generated: ").bold = True
+    meta.add_run(f"{timestamp}\n")
+    meta.add_run(f"Project: ").bold = True
+    meta.add_run("Gaming4Good Research - UGA Educational Technology")
+    
+    doc.add_paragraph()
+    doc.add_paragraph("─" * 50)
+    
+    # Transcript content
+    for seg in segments:
+        time_str = str(timedelta(seconds=int(seg['start']))).zfill(8)
+        
+        p = doc.add_paragraph()
+        p.add_run(f"[{seg['speaker']}] ").bold = True
+        p.add_run(f"{time_str}  ")
+        p.add_run(seg['text'])
+    
+    doc.save(filepath)
+
+
+def export_segments_to_json(filepath, segments, source_file):
+    """Export transcript segments to JSON"""
+    output = {
+        'source_file': source_file,
+        'generated': datetime.now().isoformat(),
+        'project': 'Gaming4Good Research',
+        'segments': segments
+    }
+    
+    with open(filepath, 'w', encoding='utf-8') as f:
+        json.dump(output, f, indent=2, ensure_ascii=False)
 
 
 class TranscriptionEngine:
@@ -535,6 +604,14 @@ class BulkSpeakerDialog(ctk.CTkToplevel):
             entry.pack(side="left", padx=10)
             self.rename_entries[speaker] = entry
         
+        rename_apply = ctk.CTkButton(
+            rename_frame,
+            text="✓ Apply Renames",
+            command=self._apply_renames,
+            width=160
+        )
+        rename_apply.pack(pady=12)
+        
         # Swap speakers section
         swap_frame = ctk.CTkFrame(frame)
         swap_frame.pack(fill="x", pady=10)
@@ -591,7 +668,7 @@ class BulkSpeakerDialog(ctk.CTkToplevel):
         
         apply_btn = ctk.CTkButton(
             btn_frame,
-            text="Apply Renames",
+            text="✓ Apply Renames",
             command=self._apply_renames,
             width=130
         )
@@ -622,6 +699,540 @@ class BulkSpeakerDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+class BatchProcessWindow(ctk.CTkToplevel):
+    """Window for batch transcription and export"""
+    
+    def __init__(self, parent):
+        super().__init__(parent)
+        
+        self.parent = parent
+        self.title("Batch Processing")
+        self.geometry("950x700")
+        self.minsize(850, 600)
+        self.resizable(True, True)
+        self.transient(parent)
+        self.grab_set()
+        
+        self.files = []
+        self.processing = False
+        self.message_queue = queue.Queue()
+        self.file_widgets = []
+        self.transcripts = {}
+        self.viewers = {}
+        
+        self._create_ui()
+        self.after(150, self._process_queue)
+    
+    def _create_ui(self):
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(2, weight=1)
+        
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=20, pady=(20, 10))
+        header.grid_columnconfigure(1, weight=1)
+        
+        title = ctk.CTkLabel(
+            header,
+            text="📚 Batch Processing",
+            font=ctk.CTkFont(size=22, weight="bold")
+        )
+        title.grid(row=0, column=0, sticky="w")
+        
+        subtitle = ctk.CTkLabel(
+            header,
+            text="Add multiple audio/video files, run them together, and export every transcript at once.",
+            font=ctk.CTkFont(size=13),
+            text_color="gray"
+        )
+        subtitle.grid(row=1, column=0, sticky="w", pady=(5, 0))
+        
+        control_frame = ctk.CTkFrame(self)
+        control_frame.grid(row=1, column=0, sticky="ew", padx=20, pady=10)
+        control_frame.grid_columnconfigure(3, weight=1)
+        
+        add_btn = ctk.CTkButton(
+            control_frame,
+            text="➕ Add Files",
+            command=self._add_files,
+            width=120,
+            height=36
+        )
+        add_btn.grid(row=0, column=0, padx=5, pady=10, sticky="w")
+        self.add_btn = add_btn
+        
+        self.model_var = ctk.StringVar(value=self.parent.model_var.get())
+        model_label = ctk.CTkLabel(control_frame, text="Model:", font=ctk.CTkFont(size=13))
+        model_label.grid(row=0, column=1, padx=(20, 5))
+        self.model_menu = ctk.CTkOptionMenu(
+            control_frame,
+            variable=self.model_var,
+            values=["tiny", "base", "small", "medium", "large", "large-v2", "large-v3"],
+            width=120
+        )
+        self.model_menu.grid(row=0, column=2, padx=(0, 10))
+        
+        self.speaker_var = ctk.StringVar(value=self.parent.speaker_var.get())
+        speaker_label = ctk.CTkLabel(control_frame, text="Speakers:", font=ctk.CTkFont(size=13))
+        speaker_label.grid(row=0, column=3, padx=(0, 5), sticky="e")
+        self.speaker_menu = ctk.CTkOptionMenu(
+            control_frame,
+            variable=self.speaker_var,
+            values=["Auto", "2", "3", "4", "5"],
+            width=90
+        )
+        self.speaker_menu.grid(row=0, column=4, padx=(0, 10), sticky="w")
+        
+        self.start_btn = ctk.CTkButton(
+            control_frame,
+            text="▶ Start Batch",
+            command=self._start_batch,
+            width=140,
+            height=36,
+            fg_color="#2d5a27",
+            hover_color="#3d7a37"
+        )
+        self.start_btn.grid(row=0, column=5, padx=5)
+        
+        export_frame = ctk.CTkFrame(control_frame, fg_color="transparent")
+        export_frame.grid(row=0, column=6, padx=10, sticky="e")
+        export_frame.grid_columnconfigure(1, weight=1)
+        
+        fmt_label = ctk.CTkLabel(export_frame, text="Export format:", font=ctk.CTkFont(size=12))
+        fmt_label.grid(row=0, column=0, sticky="e", padx=(0, 5))
+        
+        self.format_var = ctk.StringVar(value="docx")
+        self.format_menu = ctk.CTkOptionMenu(
+            export_frame,
+            variable=self.format_var,
+            values=["docx", "txt", "json"],
+            width=80
+        )
+        self.format_menu.grid(row=0, column=1, sticky="w")
+        
+        self.export_btn = ctk.CTkButton(
+            export_frame,
+            text="💾 Export All",
+            command=self._export_all,
+            width=130,
+            height=36,
+            state="disabled"
+        )
+        self.export_btn.grid(row=0, column=2, padx=(10, 0))
+        
+        self.list_frame = ctk.CTkScrollableFrame(self, label_text="Batch Queue")
+        self.list_frame.grid(row=2, column=0, sticky="nsew", padx=20, pady=(5, 10))
+        self.list_frame.grid_columnconfigure(0, weight=1)
+        
+        self.status_label = ctk.CTkLabel(
+            self,
+            text="Add files to begin.",
+            font=ctk.CTkFont(size=12),
+            text_color="gray"
+        )
+        self.status_label.grid(row=3, column=0, sticky="w", padx=20, pady=(0, 15))
+    
+    def _add_files(self):
+        filetypes = [
+            ("Media files", "*.mp4 *.wav *.mp3 *.m4a *.avi *.mov"),
+            ("Video files", "*.mp4 *.avi *.mov"),
+            ("Audio files", "*.wav *.mp3 *.m4a"),
+            ("All files", "*.*")
+        ]
+        paths = filedialog.askopenfilenames(
+            title="Select Audio/Video Files",
+            filetypes=filetypes
+        )
+        for path in paths:
+            if not any(f['path'] == path for f in self.files):
+                self.files.append({
+                    'path': path,
+                    'status': "⏳ Pending",
+                    'progress': 0.0,
+                    'message': "Waiting",
+                    'segments': None,
+                    'error': None
+                })
+        self._render_files()
+    
+    def _render_files(self):
+        for widget in self.list_frame.winfo_children():
+            widget.destroy()
+        self.file_widgets = []
+        
+        if not self.files:
+            empty = ctk.CTkLabel(
+                self.list_frame,
+                text="\nNo files added yet.\nClick “➕ Add Files” to begin.\n",
+                font=ctk.CTkFont(size=13),
+                text_color="gray"
+            )
+            empty.pack()
+            return
+        
+        for idx, item in enumerate(self.files):
+            row = ctk.CTkFrame(self.list_frame, corner_radius=8)
+            row.pack(fill="x", pady=5, padx=5)
+            row.grid_columnconfigure(1, weight=1)
+            row.grid_columnconfigure(3, weight=0)
+            
+            filename = Path(item['path']).name
+            label = ctk.CTkLabel(
+                row,
+                text=filename,
+                font=ctk.CTkFont(size=14, weight="bold")
+            )
+            label.grid(row=0, column=0, sticky="w", padx=10, pady=(8, 0))
+            
+            status_label = ctk.CTkLabel(
+                row,
+                text=item['status'],
+                font=ctk.CTkFont(size=12),
+                text_color="#c9c9c9"
+            )
+            status_label.grid(row=0, column=1, sticky="e", padx=10, pady=(8, 0))
+            
+            progress = ctk.CTkProgressBar(row, width=300)
+            progress.grid(row=1, column=0, columnspan=2, sticky="ew", padx=10, pady=6)
+            progress.set(item['progress'])
+            
+            msg_label = ctk.CTkLabel(
+                row,
+                text=item['message'],
+                font=ctk.CTkFont(size=11),
+                text_color="gray"
+            )
+            msg_label.grid(row=2, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 8))
+            
+            view_btn = ctk.CTkButton(
+                row,
+                text="View Transcript",
+                width=120,
+                state="normal" if item.get('segments') else "disabled",
+                command=lambda i=idx: self._open_viewer(i)
+            )
+            view_btn.grid(row=0, column=2, rowspan=3, padx=10, pady=8, sticky="e")
+            
+            remove_btn = ctk.CTkButton(
+                row,
+                text="Remove",
+                width=90,
+                fg_color="#8b0000",
+                hover_color="#a52a2a",
+                state="disabled" if self.processing else "normal",
+                command=lambda i=idx: self._remove_file(i)
+            )
+            remove_btn.grid(row=0, column=3, rowspan=3, padx=10, pady=8, sticky="e")
+            
+            self.file_widgets.append({
+                'status_label': status_label,
+                'progress': progress,
+                'message_label': msg_label,
+                'remove_btn': remove_btn,
+                'view_btn': view_btn
+            })
+    
+    def _remove_file(self, index):
+        if self.processing:
+            return
+        if 0 <= index < len(self.files):
+            del self.files[index]
+            self._render_files()
+            if index in self.viewers:
+                try:
+                    self.viewers[index].destroy()
+                except Exception:
+                    pass
+                del self.viewers[index]
+    
+    def _start_batch(self):
+        if self.processing:
+            return
+        if not self.files:
+            messagebox.showwarning("No Files", "Please add at least one file to process.")
+            return
+        
+        if not self.parent.config.get('hf_token'):
+            self.parent._prompt_for_token()
+            if not self.parent.config.get('hf_token'):
+                return
+        
+        self.processing = True
+        self.status_label.configure(text="Loading models and starting batch...")
+        self.add_btn.configure(state="disabled")
+        self.start_btn.configure(state="disabled", text="Working...")
+        self.export_btn.configure(state="disabled")
+        for widgets in self.file_widgets:
+            widgets['remove_btn'].configure(state="disabled")
+        
+        model_size = self.model_var.get()
+        speaker_count = self.speaker_var.get()
+        num_speakers = None if speaker_count == "Auto" else int(speaker_count)
+        
+        thread = threading.Thread(
+            target=self._batch_worker,
+            args=(model_size, num_speakers),
+            daemon=True
+        )
+        thread.start()
+    
+    def _batch_worker(self, model_size, num_speakers):
+        try:
+            engine = TranscriptionEngine(
+                hf_token=self.parent.config['hf_token'],
+                model_size=model_size,
+                progress_callback=lambda *_: None
+            )
+            engine.load_models()
+            for idx, item in enumerate(self.files):
+                def progress_cb(msg, pct, file_idx=idx):
+                    self.message_queue.put(("progress", file_idx, msg, pct / 100))
+                engine.progress_callback = progress_cb
+                self.message_queue.put(("status", idx, "Starting...", 0.05))
+                try:
+                    segments = engine.transcribe(item['path'], num_speakers)
+                    self.message_queue.put(("done", idx, segments, 1.0))
+                except Exception as e:
+                    self.message_queue.put(("error", idx, str(e), 0.0))
+            self.message_queue.put(("complete", None, None, None))
+        except Exception as e:
+            self.message_queue.put(("fatal", None, str(e), None))
+    
+    def _process_queue(self):
+        try:
+            while True:
+                msg_type, idx, data, progress = self.message_queue.get_nowait()
+                
+                if msg_type == "progress" and idx is not None and idx < len(self.files):
+                    self.files[idx]['message'] = data
+                    self.files[idx]['progress'] = progress
+                    widgets = self.file_widgets[idx]
+                    widgets['progress'].set(progress)
+                    widgets['message_label'].configure(text=data)
+                
+                elif msg_type == "status" and idx is not None and idx < len(self.files):
+                    self.files[idx]['status'] = "⏳ In Progress"
+                    widgets = self.file_widgets[idx]
+                    widgets['status_label'].configure(text="⏳ In Progress", text_color="#c9c9c9")
+                    widgets['progress'].set(progress or 0.0)
+                    widgets['message_label'].configure(text=data)
+                
+                elif msg_type == "done" and idx is not None and idx < len(self.files):
+                    self.files[idx]['status'] = "✅ Done"
+                    self.files[idx]['segments'] = data
+                    widgets = self.file_widgets[idx]
+                    widgets['status_label'].configure(text="✅ Done", text_color="#7de191")
+                    widgets['progress'].set(1.0)
+                    widgets['message_label'].configure(text="Finished successfully.")
+                    widgets['view_btn'].configure(state="normal")
+                
+                elif msg_type == "error" and idx is not None and idx < len(self.files):
+                    self.files[idx]['status'] = "❌ Error"
+                    self.files[idx]['error'] = data
+                    widgets = self.file_widgets[idx]
+                    widgets['status_label'].configure(text="❌ Error", text_color="#ff8383")
+                    widgets['message_label'].configure(text=data)
+                    widgets['progress'].set(0.0)
+                
+                elif msg_type == "complete":
+                    self.processing = False
+                    self.status_label.configure(text="Batch complete. Export transcripts when ready.")
+                    self.add_btn.configure(state="normal")
+                    self.start_btn.configure(state="normal", text="▶ Start Batch")
+                    if any(f.get('segments') for f in self.files):
+                        self.export_btn.configure(state="normal")
+                
+                elif msg_type == "fatal":
+                    self.processing = False
+                    self.status_label.configure(text="Batch failed to start.")
+                    self.add_btn.configure(state="normal")
+                    self.start_btn.configure(state="normal", text="▶ Start Batch")
+                    messagebox.showerror("Batch Error", f"Batch could not start:\n\n{data}")
+        except queue.Empty:
+            pass
+        
+        self.after(150, self._process_queue)
+    
+    def _open_viewer(self, index):
+        if index >= len(self.files):
+            return
+        file_item = self.files[index]
+        if not file_item.get('segments'):
+            messagebox.showwarning("Not Ready", "Transcript not available for this file yet.")
+            return
+        
+        # Reuse existing viewer if open
+        existing = self.viewers.get(index)
+        if existing and existing.winfo_exists():
+            existing.focus()
+            return
+        
+        def on_save(updated_segments):
+            self.files[index]['segments'] = updated_segments
+            self.file_widgets[index]['message_label'].configure(text="Speaker names updated.")
+        
+        viewer = BatchTranscriptViewer(self, file_item, on_save=on_save)
+        self.viewers[index] = viewer
+    
+    def _export_all(self):
+        completed = [f for f in self.files if f.get('segments')]
+        if not completed:
+            messagebox.showwarning("No Transcripts", "No completed transcripts to export.")
+            return
+        
+        folder = filedialog.askdirectory(title="Select Export Folder")
+        if not folder:
+            return
+        
+        fmt = self.format_var.get()
+        exported = 0
+        for item in completed:
+            stem = Path(item['path']).stem
+            target = Path(folder) / f"{stem}_transcript.{fmt}"
+            try:
+                if fmt == "txt":
+                    export_segments_to_txt(target, item['segments'], item['path'])
+                elif fmt == "docx":
+                    export_segments_to_docx(target, item['segments'], item['path'])
+                else:
+                    export_segments_to_json(target, item['segments'], item['path'])
+                exported += 1
+            except Exception as e:
+                messagebox.showwarning("Export Skipped", f"Could not export {stem}: {e}")
+        
+        if exported:
+            messagebox.showinfo("Export Complete", f"Exported {exported} transcript(s) to:\n{folder}")
+        self.status_label.configure(text="Exports finished.")
+
+
+class BatchTranscriptViewer(ctk.CTkToplevel):
+    """Read-only transcript viewer with speaker rename for batch items"""
+    
+    def __init__(self, parent, file_item, on_save):
+        super().__init__(parent)
+        
+        self.title(f"Transcript: {Path(file_item['path']).name}")
+        self.geometry("900x650")
+        self.minsize(750, 500)
+        self.resizable(True, True)
+        self.transient(parent)
+        self.grab_set()
+        
+        self.file_item = file_item
+        self.on_save = on_save
+        self.segments = deepcopy(file_item['segments'])
+        
+        self._create_ui()
+    
+    def _create_ui(self):
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=20, pady=(20, 10))
+        header.grid_columnconfigure(1, weight=1)
+        
+        title = ctk.CTkLabel(
+            header,
+            text="Transcript Preview",
+            font=ctk.CTkFont(size=20, weight="bold")
+        )
+        title.grid(row=0, column=0, sticky="w")
+        
+        subtitle = ctk.CTkLabel(
+            header,
+            text="View the transcript for this batch item. Use Edit Speakers to rename across this file.",
+            font=ctk.CTkFont(size=12),
+            text_color="gray"
+        )
+        subtitle.grid(row=1, column=0, sticky="w", pady=(5, 0))
+        
+        controls = ctk.CTkFrame(header, fg_color="transparent")
+        controls.grid(row=0, column=1, rowspan=2, sticky="e")
+        
+        edit_btn = ctk.CTkButton(
+            controls,
+            text="✏️  Edit Speakers",
+            command=self._bulk_edit,
+            width=150
+        )
+        edit_btn.pack(side="left", padx=5)
+        
+        close_btn = ctk.CTkButton(
+            controls,
+            text="Close",
+            command=self.destroy,
+            width=90,
+            fg_color="gray"
+        )
+        close_btn.pack(side="left", padx=5)
+        
+        self.list_frame = ctk.CTkScrollableFrame(self, label_text="Transcript Segments")
+        self.list_frame.grid(row=1, column=0, sticky="nsew", padx=20, pady=(0, 20))
+        self.list_frame.grid_columnconfigure(0, weight=1)
+        
+        self.status_label = ctk.CTkLabel(
+            self,
+            text="Ready.",
+            font=ctk.CTkFont(size=12),
+            text_color="gray"
+        )
+        self.status_label.grid(row=2, column=0, sticky="w", padx=20, pady=(0, 15))
+        
+        self._render_segments()
+    
+    def _render_segments(self):
+        for widget in self.list_frame.winfo_children():
+            widget.destroy()
+        
+        for seg in self.segments:
+            row = ctk.CTkFrame(self.list_frame, fg_color="#222222", corner_radius=8)
+            row.pack(fill="x", pady=3, padx=5)
+            row.grid_columnconfigure(0, weight=1)
+            
+            time_str = str(timedelta(seconds=int(seg['start']))).zfill(8)
+            header = ctk.CTkLabel(
+                row,
+                text=f"[{seg['speaker']}] {time_str}",
+                font=ctk.CTkFont(size=13, weight="bold"),
+                text_color="#7eb8ff"
+            )
+            header.pack(anchor="w", padx=10, pady=(8, 0))
+            
+            text_label = ctk.CTkLabel(
+                row,
+                text=seg['text'],
+                font=ctk.CTkFont(size=13),
+                wraplength=800,
+                justify="left"
+            )
+            text_label.pack(anchor="w", padx=10, pady=(2, 8))
+    
+    def _bulk_edit(self):
+        speakers = sorted(set(seg['speaker'] for seg in self.segments))
+        dialog = BulkSpeakerDialog(self, speakers)
+        self.wait_window(dialog)
+        
+        if not dialog.result:
+            return
+        
+        action, data = dialog.result
+        if action == 'rename':
+            for seg in self.segments:
+                if seg['speaker'] in data:
+                    seg['speaker'] = data[seg['speaker']]
+            self._render_segments()
+            self.status_label.configure(text="Speaker names updated for this transcript.", text_color="#7de191")
+            self.on_save(self.segments)
+        elif action == 'swap':
+            speaker_a, speaker_b = data
+            for seg in self.segments:
+                if seg['speaker'] == speaker_a:
+                    seg['speaker'] = speaker_b
+                elif seg['speaker'] == speaker_b:
+                    seg['speaker'] = speaker_a
+            self._render_segments()
+            self.status_label.configure(text=f"Swapped {speaker_a} ↔ {speaker_b}.", text_color="#7de191")
+            self.on_save(self.segments)
 class TranscriptionApp(ctk.CTk):
     """Main application window"""
     
@@ -778,6 +1389,16 @@ class TranscriptionApp(ctk.CTk):
         # Action buttons
         action_frame = ctk.CTkFrame(controls, fg_color="transparent")
         action_frame.grid(row=0, column=2, sticky="e", padx=10)
+        
+        self.batch_btn = ctk.CTkButton(
+            action_frame,
+            text="📚  Batch Process",
+            command=self._open_batch_process,
+            width=150,
+            height=40,
+            font=ctk.CTkFont(size=14)
+        )
+        self.batch_btn.pack(side="left", padx=5)
         
         self.transcribe_btn = ctk.CTkButton(
             action_frame,
@@ -1192,6 +1813,7 @@ class TranscriptionApp(ctk.CTk):
                         seg['speaker'] = data[seg['speaker']]
                 self._display_segments()
                 self._update_status("Speaker names updated", 1.0)
+                messagebox.showinfo("Speakers Updated", "Speaker names were updated successfully.")
                 
             elif action == 'swap':
                 speaker_a, speaker_b = data
@@ -1203,6 +1825,13 @@ class TranscriptionApp(ctk.CTk):
                         seg['speaker'] = speaker_a
                 self._display_segments()
                 self._update_status(f"Swapped {speaker_a} ↔ {speaker_b}", 1.0)
+
+    def _open_batch_process(self):
+        """Open batch processing window"""
+        if hasattr(self, "batch_window") and self.batch_window.winfo_exists():
+            self.batch_window.focus()
+            return
+        self.batch_window = BatchProcessWindow(self)
     
     def _export_transcript(self):
         """Export transcript to file"""
@@ -1254,67 +1883,15 @@ class TranscriptionApp(ctk.CTk):
     
     def _export_txt(self, filepath):
         """Export as plain text"""
-        with open(filepath, 'w', encoding='utf-8') as f:
-            filename = Path(self.current_file).name
-            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            
-            f.write(f"TRANSCRIPT: {filename}\n")
-            f.write(f"Generated: {timestamp}\n")
-            f.write("=" * 70 + "\n\n")
-            
-            for seg in self.transcript_segments:
-                time_str = str(timedelta(seconds=int(seg['start']))).zfill(8)
-                f.write(f"[{seg['speaker']}] {time_str}  {seg['text']}\n\n")
+        export_segments_to_txt(filepath, self.transcript_segments, self.current_file)
     
     def _export_docx(self, filepath):
         """Export as Word document"""
-        from docx import Document
-        from docx.shared import Pt
-        from docx.enum.text import WD_ALIGN_PARAGRAPH
-        
-        doc = Document()
-        
-        # Title
-        title = doc.add_heading('Interview Transcript', 0)
-        title.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        
-        # Metadata
-        filename = Path(self.current_file).name
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        
-        meta = doc.add_paragraph()
-        meta.add_run(f"Source File: ").bold = True
-        meta.add_run(f"{filename}\n")
-        meta.add_run(f"Generated: ").bold = True
-        meta.add_run(f"{timestamp}\n")
-        meta.add_run(f"Project: ").bold = True
-        meta.add_run("Gaming4Good Research - UGA Educational Technology")
-        
-        doc.add_paragraph()
-        doc.add_paragraph("─" * 50)
-        
-        # Transcript content
-        for seg in self.transcript_segments:
-            time_str = str(timedelta(seconds=int(seg['start']))).zfill(8)
-            
-            p = doc.add_paragraph()
-            p.add_run(f"[{seg['speaker']}] ").bold = True
-            p.add_run(f"{time_str}  ")
-            p.add_run(seg['text'])
-        
-        doc.save(filepath)
+        export_segments_to_docx(filepath, self.transcript_segments, self.current_file)
     
     def _export_json(self, filepath):
         """Export as JSON for further processing"""
-        output = {
-            'source_file': self.current_file,
-            'generated': datetime.now().isoformat(),
-            'project': 'Gaming4Good Research',
-            'segments': self.transcript_segments
-        }
-        
-        with open(filepath, 'w', encoding='utf-8') as f:
-            json.dump(output, f, indent=2, ensure_ascii=False)
+        export_segments_to_json(filepath, self.transcript_segments, self.current_file)
     
     def _open_settings(self):
         """Open settings dialog"""
