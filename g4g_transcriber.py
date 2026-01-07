@@ -1105,7 +1105,7 @@ class BatchProcessWindow(ctk.CTkToplevel):
 
 
 class BatchTranscriptViewer(ctk.CTkToplevel):
-    """Interactive transcript viewer with full editing capabilities for batch items"""
+    """Read-only transcript viewer with speaker rename for batch items"""
     
     def __init__(self, parent, file_item, on_save):
         super().__init__(parent)
@@ -1140,7 +1140,7 @@ class BatchTranscriptViewer(ctk.CTkToplevel):
         
         subtitle = ctk.CTkLabel(
             header,
-            text="Click any segment to edit speaker labels and text. Use Edit Speakers for bulk operations.",
+            text="View the transcript for this batch item. Use Edit Speakers to rename across this file.",
             font=ctk.CTkFont(size=12),
             text_color="gray"
         )
@@ -1181,124 +1181,32 @@ class BatchTranscriptViewer(ctk.CTkToplevel):
         self._render_segments()
     
     def _render_segments(self):
-        """Display transcript segments as clickable cards with hover effects"""
         for widget in self.list_frame.winfo_children():
             widget.destroy()
-
-        if not self.segments:
-            return
-
-        # Speaker colors for visual distinction (same as main app)
-        speaker_colors = {
-            "Speaker 1": "#1e3a5f",
-            "Speaker 2": "#3d1f1f",
-            "Speaker 3": "#1f3d1f",
-            "Speaker 4": "#3d3d1f",
-            "Speaker 5": "#2d1f3d",
-        }
-        default_color = "#2d2d2d"
-
-        for i, seg in enumerate(self.segments):
-            # Get color for speaker
-            color = speaker_colors.get(seg['speaker'], default_color)
-
-            # Create segment card
-            card = ctk.CTkFrame(self.list_frame, fg_color=color, corner_radius=8)
-            card.pack(fill="x", pady=4, padx=5)
-            card.grid_columnconfigure(1, weight=1)
-
-            # Timestamp
+        
+        for seg in self.segments:
+            row = ctk.CTkFrame(self.list_frame, fg_color="#222222", corner_radius=8)
+            row.pack(fill="x", pady=3, padx=5)
+            row.grid_columnconfigure(0, weight=1)
+            
             time_str = str(timedelta(seconds=int(seg['start']))).zfill(8)
-
-            # Header with speaker and time
-            header = ctk.CTkFrame(card, fg_color="transparent")
-            header.pack(fill="x", padx=10, pady=(8, 2))
-
-            speaker_label = ctk.CTkLabel(
-                header,
-                text=f"[{seg['speaker']}]",
+            header = ctk.CTkLabel(
+                row,
+                text=f"[{seg['speaker']}] {time_str}",
                 font=ctk.CTkFont(size=13, weight="bold"),
                 text_color="#7eb8ff"
             )
-            speaker_label.pack(side="left")
-
-            time_label = ctk.CTkLabel(
-                header,
-                text=time_str,
-                font=ctk.CTkFont(size=12),
-                text_color="#888888"
-            )
-            time_label.pack(side="left", padx=10)
-
-            edit_hint = ctk.CTkLabel(
-                header,
-                text="click to edit",
-                font=ctk.CTkFont(size=10),
-                text_color="#555555"
-            )
-            edit_hint.pack(side="right")
-
-            # Text content
+            header.pack(anchor="w", padx=10, pady=(8, 0))
+            
             text_label = ctk.CTkLabel(
-                card,
+                row,
                 text=seg['text'],
                 font=ctk.CTkFont(size=13),
                 wraplength=800,
-                justify="left",
-                anchor="w"
+                justify="left"
             )
-            text_label.pack(fill="x", padx=10, pady=(2, 10))
-
-            # Make entire card clickable with hover effects
-            for widget in [card, header, speaker_label, time_label, text_label, edit_hint]:
-                widget.bind("<Button-1>", lambda e, idx=i: self._edit_segment(idx))
-                widget.bind("<Enter>", lambda e, c=card: c.configure(fg_color="#404040"))
-                widget.bind("<Leave>", lambda e, c=card, clr=color: c.configure(fg_color=clr))
-
-    def _edit_segment(self, index):
-        """Open segment editor dialog for individual segment editing"""
-        if index >= len(self.segments):
-            return
-
-        # Get all unique speakers
-        speakers = list(set(seg['speaker'] for seg in self.segments))
-        speakers.sort()
-
-        # Add some default options
-        for default in ["Speaker 1", "Speaker 2", "Speaker 3", "Speaker 4", "Speaker 5",
-                       "Interviewer", "Participant", "Researcher"]:
-            if default not in speakers:
-                speakers.append(default)
-
-        dialog = SegmentEditorDialog(
-            self,
-            self.segments[index],
-            index,
-            speakers
-        )
-        self.wait_window(dialog)
-
-        if dialog.result:
-            action, data = dialog.result
-
-            if action == 'save':
-                self.segments[index] = data
-                self._render_segments()
-                self.status_label.configure(
-                    text=f"Segment #{index + 1} updated",
-                    text_color="#7de191"
-                )
-                self.on_save(self.segments)
-
-            elif action == 'delete':
-                del self.segments[index]
-                self._render_segments()
-                self.status_label.configure(
-                    text=f"Segment deleted",
-                    text_color="#7de191"
-                )
-                self.on_save(self.segments)
-
+            text_label.pack(anchor="w", padx=10, pady=(2, 8))
+    
     def _bulk_edit(self):
         speakers = sorted(set(seg['speaker'] for seg in self.segments))
         dialog = BulkSpeakerDialog(self, speakers)
