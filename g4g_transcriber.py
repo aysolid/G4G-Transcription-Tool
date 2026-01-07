@@ -538,9 +538,131 @@ class SegmentEditorDialog(ctk.CTkToplevel):
             self.destroy()
 
 
+class InsertSegmentDialog(ctk.CTkToplevel):
+    """Dialog for inserting a new segment"""
+
+    def __init__(self, parent, all_speakers, after_index=None):
+        super().__init__(parent)
+
+        self.title("Insert New Segment")
+        self.geometry("600x400")
+        self.resizable(True, True)
+        self.transient(parent)
+        self.grab_set()
+
+        self.all_speakers = all_speakers
+        self.after_index = after_index
+        self.result = None
+
+        # Center on parent
+        self.update_idletasks()
+        x = parent.winfo_x() + (parent.winfo_width() - 600) // 2
+        y = parent.winfo_y() + (parent.winfo_height() - 400) // 2
+        self.geometry(f"+{x}+{y}")
+
+        self._create_ui()
+
+    def _create_ui(self):
+        frame = ctk.CTkFrame(self, fg_color="transparent")
+        frame.pack(fill="both", expand=True, padx=20, pady=20)
+        frame.grid_columnconfigure(1, weight=1)
+
+        # Title
+        position_text = f" after segment #{self.after_index + 1}" if self.after_index is not None else " at the beginning"
+        title = ctk.CTkLabel(
+            frame,
+            text=f"Insert New Segment{position_text}",
+            font=ctk.CTkFont(size=18, weight="bold")
+        )
+        title.grid(row=0, column=0, columnspan=2, pady=(0, 20), sticky="w")
+
+        # Speaker selection
+        speaker_label = ctk.CTkLabel(frame, text="Speaker:", font=ctk.CTkFont(size=13))
+        speaker_label.grid(row=1, column=0, sticky="w", pady=5)
+
+        self.speaker_var = ctk.StringVar(value=self.all_speakers[0] if self.all_speakers else "Speaker 1")
+        self.speaker_menu = ctk.CTkOptionMenu(
+            frame,
+            variable=self.speaker_var,
+            values=self.all_speakers if self.all_speakers else ["Speaker 1", "Speaker 2"],
+            width=200
+        )
+        self.speaker_menu.grid(row=1, column=1, sticky="w", pady=5)
+
+        # Custom speaker name entry
+        custom_label = ctk.CTkLabel(frame, text="Or enter custom name:", font=ctk.CTkFont(size=12))
+        custom_label.grid(row=2, column=0, sticky="w", pady=5)
+
+        self.custom_entry = ctk.CTkEntry(frame, width=200, placeholder_text="e.g., Interviewer, Participant A")
+        self.custom_entry.grid(row=2, column=1, sticky="w", pady=5)
+
+        # Text editing
+        text_label = ctk.CTkLabel(frame, text="Text:", font=ctk.CTkFont(size=13))
+        text_label.grid(row=3, column=0, sticky="nw", pady=5)
+
+        self.text_box = ctk.CTkTextbox(frame, height=180, wrap="word")
+        self.text_box.grid(row=3, column=1, sticky="nsew", pady=5)
+        self.text_box.insert("1.0", "")
+        frame.grid_rowconfigure(3, weight=1)
+
+        # Info label
+        info_label = ctk.CTkLabel(
+            frame,
+            text="Note: Timestamp will be set automatically based on position",
+            font=ctk.CTkFont(size=11),
+            text_color="gray"
+        )
+        info_label.grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+        # Buttons
+        btn_frame = ctk.CTkFrame(frame, fg_color="transparent")
+        btn_frame.grid(row=5, column=0, columnspan=2, pady=(20, 0), sticky="e")
+
+        cancel_btn = ctk.CTkButton(
+            btn_frame,
+            text="Cancel",
+            command=self.destroy,
+            width=100,
+            fg_color="gray"
+        )
+        cancel_btn.pack(side="left", padx=5)
+
+        save_btn = ctk.CTkButton(
+            btn_frame,
+            text="✓ Insert Segment",
+            command=self._save,
+            width=140
+        )
+        save_btn.pack(side="left", padx=5)
+
+    def _save(self):
+        # Use custom name if provided, otherwise use dropdown selection
+        custom_name = self.custom_entry.get().strip()
+        speaker = custom_name if custom_name else self.speaker_var.get()
+
+        text = self.text_box.get("1.0", "end").strip()
+
+        if not text:
+            messagebox.showwarning("Empty Text", "Please enter some text for the segment.")
+            return
+
+        # Create new segment with placeholder timestamps
+        # They will be adjusted in the parent based on position
+        new_segment = {
+            'speaker': speaker,
+            'start': 0.0,
+            'end': 0.0,
+            'text': text,
+            'confidence': 'high'
+        }
+
+        self.result = new_segment
+        self.destroy()
+
+
 class BulkSpeakerDialog(ctk.CTkToplevel):
     """Dialog for bulk speaker operations"""
-    
+
     def __init__(self, parent, speakers):
         super().__init__(parent)
         
@@ -1105,22 +1227,23 @@ class BatchProcessWindow(ctk.CTkToplevel):
 
 
 class BatchTranscriptViewer(ctk.CTkToplevel):
-    """Read-only transcript viewer with speaker rename for batch items"""
-    
+    """Transcript viewer with individual segment editing and insert capability for batch items"""
+
     def __init__(self, parent, file_item, on_save):
         super().__init__(parent)
-        
+
         self.title(f"Transcript: {Path(file_item['path']).name}")
         self.geometry("900x650")
         self.minsize(750, 500)
         self.resizable(True, True)
         self.transient(parent)
         self.grab_set()
-        
+
         self.file_item = file_item
         self.on_save = on_save
         self.segments = deepcopy(file_item['segments'])
-        
+        self.selected_segment_index = None
+
         self._create_ui()
     
     def _create_ui(self):
@@ -1140,7 +1263,7 @@ class BatchTranscriptViewer(ctk.CTkToplevel):
         
         subtitle = ctk.CTkLabel(
             header,
-            text="View the transcript for this batch item. Use Edit Speakers to rename across this file.",
+            text="Click any segment to edit, use '+ Insert' buttons to add new segments, or Edit Speakers to rename in bulk.",
             font=ctk.CTkFont(size=12),
             text_color="gray"
         )
@@ -1181,32 +1304,192 @@ class BatchTranscriptViewer(ctk.CTkToplevel):
         self._render_segments()
     
     def _render_segments(self):
+        """Display transcript segments as clickable cards with insert buttons"""
         for widget in self.list_frame.winfo_children():
             widget.destroy()
-        
-        for seg in self.segments:
-            row = ctk.CTkFrame(self.list_frame, fg_color="#222222", corner_radius=8)
-            row.pack(fill="x", pady=3, padx=5)
-            row.grid_columnconfigure(0, weight=1)
-            
+
+        if not self.segments:
+            return
+
+        # Add insert button at the beginning
+        insert_btn_top = ctk.CTkButton(
+            self.list_frame,
+            text="+ Insert segment here",
+            command=lambda: self._insert_segment(after_index=-1),
+            width=200,
+            height=28,
+            fg_color="#2a5a2a",
+            hover_color="#3a7a3a",
+            font=ctk.CTkFont(size=11)
+        )
+        insert_btn_top.pack(pady=5)
+
+        # Speaker colors for visual distinction
+        speaker_colors = {
+            "Speaker 1": "#1e3a5f",
+            "Speaker 2": "#3d1f1f",
+            "Speaker 3": "#1f3d1f",
+            "Speaker 4": "#3d3d1f",
+            "Speaker 5": "#2d1f3d",
+        }
+        default_color = "#2d2d2d"
+
+        for i, seg in enumerate(self.segments):
+            # Get color for speaker
+            color = speaker_colors.get(seg['speaker'], default_color)
+
+            # Create segment card
+            card = ctk.CTkFrame(self.list_frame, fg_color=color, corner_radius=8)
+            card.pack(fill="x", pady=4, padx=5)
+            card.grid_columnconfigure(1, weight=1)
+
+            # Timestamp
             time_str = str(timedelta(seconds=int(seg['start']))).zfill(8)
-            header = ctk.CTkLabel(
-                row,
-                text=f"[{seg['speaker']}] {time_str}",
+
+            # Header with speaker and time
+            header = ctk.CTkFrame(card, fg_color="transparent")
+            header.pack(fill="x", padx=10, pady=(8, 2))
+
+            speaker_label = ctk.CTkLabel(
+                header,
+                text=f"[{seg['speaker']}]",
                 font=ctk.CTkFont(size=13, weight="bold"),
                 text_color="#7eb8ff"
             )
-            header.pack(anchor="w", padx=10, pady=(8, 0))
-            
+            speaker_label.pack(side="left")
+
+            time_label = ctk.CTkLabel(
+                header,
+                text=time_str,
+                font=ctk.CTkFont(size=12),
+                text_color="#888888"
+            )
+            time_label.pack(side="left", padx=10)
+
+            edit_hint = ctk.CTkLabel(
+                header,
+                text="click to edit",
+                font=ctk.CTkFont(size=10),
+                text_color="#555555"
+            )
+            edit_hint.pack(side="right")
+
+            # Text content
             text_label = ctk.CTkLabel(
-                row,
+                card,
                 text=seg['text'],
                 font=ctk.CTkFont(size=13),
                 wraplength=800,
-                justify="left"
+                justify="left",
+                anchor="w"
             )
-            text_label.pack(anchor="w", padx=10, pady=(2, 8))
-    
+            text_label.pack(fill="x", padx=10, pady=(2, 10))
+
+            # Make entire card clickable
+            for widget in [card, header, speaker_label, time_label, text_label, edit_hint]:
+                widget.bind("<Button-1>", lambda e, idx=i: self._edit_segment(idx))
+                widget.bind("<Enter>", lambda e, c=card: c.configure(fg_color="#404040"))
+                widget.bind("<Leave>", lambda e, c=card, clr=color: c.configure(fg_color=clr))
+
+            # Add insert button after this segment
+            insert_btn = ctk.CTkButton(
+                self.list_frame,
+                text="+ Insert segment here",
+                command=lambda idx=i: self._insert_segment(after_index=idx),
+                width=200,
+                height=28,
+                fg_color="#2a5a2a",
+                hover_color="#3a7a3a",
+                font=ctk.CTkFont(size=11)
+            )
+            insert_btn.pack(pady=5)
+
+    def _insert_segment(self, after_index):
+        """Insert a new segment after the specified index"""
+        # Get all unique speakers
+        speakers = list(set(seg['speaker'] for seg in self.segments))
+        speakers.sort()
+
+        # Add some default options
+        for default in ["Speaker 1", "Speaker 2", "Speaker 3", "Speaker 4", "Speaker 5",
+                       "Interviewer", "Participant", "Researcher"]:
+            if default not in speakers:
+                speakers.append(default)
+
+        dialog = InsertSegmentDialog(self, speakers, after_index)
+        self.wait_window(dialog)
+
+        if dialog.result:
+            new_segment = dialog.result
+
+            # Calculate appropriate timestamps based on position
+            if after_index == -1:
+                # Insert at the beginning
+                if self.segments:
+                    new_segment['start'] = max(0, self.segments[0]['start'] - 5.0)
+                    new_segment['end'] = self.segments[0]['start']
+                else:
+                    new_segment['start'] = 0.0
+                    new_segment['end'] = 5.0
+                insert_position = 0
+            elif after_index >= len(self.segments) - 1:
+                # Insert at the end
+                prev_seg = self.segments[after_index]
+                new_segment['start'] = prev_seg['end']
+                new_segment['end'] = prev_seg['end'] + 5.0
+                insert_position = after_index + 1
+            else:
+                # Insert in the middle
+                prev_seg = self.segments[after_index]
+                next_seg = self.segments[after_index + 1]
+                new_segment['start'] = prev_seg['end']
+                new_segment['end'] = next_seg['start']
+                insert_position = after_index + 1
+
+            # Insert the new segment
+            self.segments.insert(insert_position, new_segment)
+            self._render_segments()
+            self.status_label.configure(text=f"New segment inserted at position #{insert_position + 1}", text_color="#7de191")
+            self.on_save(self.segments)
+
+    def _edit_segment(self, index):
+        """Open segment editor dialog"""
+        if index >= len(self.segments):
+            return
+
+        # Get all unique speakers
+        speakers = list(set(seg['speaker'] for seg in self.segments))
+        speakers.sort()
+
+        # Add some default options
+        for default in ["Speaker 1", "Speaker 2", "Speaker 3", "Speaker 4", "Speaker 5",
+                       "Interviewer", "Participant", "Researcher"]:
+            if default not in speakers:
+                speakers.append(default)
+
+        dialog = SegmentEditorDialog(
+            self,
+            self.segments[index],
+            index,
+            speakers
+        )
+        self.wait_window(dialog)
+
+        if dialog.result:
+            action, data = dialog.result
+
+            if action == 'save':
+                self.segments[index] = data
+                self._render_segments()
+                self.status_label.configure(text=f"Segment #{index + 1} updated", text_color="#7de191")
+                self.on_save(self.segments)
+
+            elif action == 'delete':
+                del self.segments[index]
+                self._render_segments()
+                self.status_label.configure(text=f"Segment deleted", text_color="#7de191")
+                self.on_save(self.segments)
+
     def _bulk_edit(self):
         speakers = sorted(set(seg['speaker'] for seg in self.segments))
         dialog = BulkSpeakerDialog(self, speakers)
@@ -1454,7 +1737,7 @@ class TranscriptionApp(ctk.CTk):
         # Instructions bar
         self.instruction_label = ctk.CTkLabel(
             content,
-            text="💡 After transcription, click any segment to edit speaker labels",
+            text="💡 After transcription, click any segment to edit, or use '+ Insert' buttons to add new segments",
             font=ctk.CTkFont(size=12),
             text_color="gray"
         )
@@ -1679,40 +1962,53 @@ class TranscriptionApp(ctk.CTk):
         self.progress.set(progress)
     
     def _display_segments(self):
-        """Display transcript segments as clickable cards"""
+        """Display transcript segments as clickable cards with insert buttons"""
         # Clear existing content
         for widget in self.segments_frame.winfo_children():
             widget.destroy()
-        
+
         if not self.transcript_segments:
             return
-        
+
+        # Add insert button at the beginning
+        insert_btn_top = ctk.CTkButton(
+            self.segments_frame,
+            text="+ Insert segment here",
+            command=lambda: self._insert_segment(after_index=-1),
+            width=200,
+            height=28,
+            fg_color="#2a5a2a",
+            hover_color="#3a7a3a",
+            font=ctk.CTkFont(size=11)
+        )
+        insert_btn_top.pack(pady=5)
+
         # Speaker colors for visual distinction
         speaker_colors = {
             "Speaker 1": "#1e3a5f",
-            "Speaker 2": "#3d1f1f", 
+            "Speaker 2": "#3d1f1f",
             "Speaker 3": "#1f3d1f",
             "Speaker 4": "#3d3d1f",
             "Speaker 5": "#2d1f3d",
         }
         default_color = "#2d2d2d"
-        
+
         for i, seg in enumerate(self.transcript_segments):
             # Get color for speaker
             color = speaker_colors.get(seg['speaker'], default_color)
-            
+
             # Create segment card
             card = ctk.CTkFrame(self.segments_frame, fg_color=color, corner_radius=8)
             card.pack(fill="x", pady=4, padx=5)
             card.grid_columnconfigure(1, weight=1)
-            
+
             # Timestamp
             time_str = str(timedelta(seconds=int(seg['start']))).zfill(8)
-            
+
             # Header with speaker and time
             header = ctk.CTkFrame(card, fg_color="transparent")
             header.pack(fill="x", padx=10, pady=(8, 2))
-            
+
             speaker_label = ctk.CTkLabel(
                 header,
                 text=f"[{seg['speaker']}]",
@@ -1720,7 +2016,7 @@ class TranscriptionApp(ctk.CTk):
                 text_color="#7eb8ff"
             )
             speaker_label.pack(side="left")
-            
+
             time_label = ctk.CTkLabel(
                 header,
                 text=time_str,
@@ -1728,7 +2024,7 @@ class TranscriptionApp(ctk.CTk):
                 text_color="#888888"
             )
             time_label.pack(side="left", padx=10)
-            
+
             edit_hint = ctk.CTkLabel(
                 header,
                 text="click to edit",
@@ -1736,7 +2032,7 @@ class TranscriptionApp(ctk.CTk):
                 text_color="#555555"
             )
             edit_hint.pack(side="right")
-            
+
             # Text content
             text_label = ctk.CTkLabel(
                 card,
@@ -1747,28 +2043,88 @@ class TranscriptionApp(ctk.CTk):
                 anchor="w"
             )
             text_label.pack(fill="x", padx=10, pady=(2, 10))
-            
+
             # Make entire card clickable
             for widget in [card, header, speaker_label, time_label, text_label, edit_hint]:
                 widget.bind("<Button-1>", lambda e, idx=i: self._edit_segment(idx))
                 widget.bind("<Enter>", lambda e, c=card: c.configure(fg_color="#404040"))
                 widget.bind("<Leave>", lambda e, c=card, clr=color: c.configure(fg_color=clr))
+
+            # Add insert button after this segment
+            insert_btn = ctk.CTkButton(
+                self.segments_frame,
+                text="+ Insert segment here",
+                command=lambda idx=i: self._insert_segment(after_index=idx),
+                width=200,
+                height=28,
+                fg_color="#2a5a2a",
+                hover_color="#3a7a3a",
+                font=ctk.CTkFont(size=11)
+            )
+            insert_btn.pack(pady=5)
     
+    def _insert_segment(self, after_index):
+        """Insert a new segment after the specified index"""
+        # Get all unique speakers
+        speakers = list(set(seg['speaker'] for seg in self.transcript_segments))
+        speakers.sort()
+
+        # Add some default options
+        for default in ["Speaker 1", "Speaker 2", "Speaker 3", "Speaker 4", "Speaker 5",
+                       "Interviewer", "Participant", "Researcher"]:
+            if default not in speakers:
+                speakers.append(default)
+
+        dialog = InsertSegmentDialog(self, speakers, after_index)
+        self.wait_window(dialog)
+
+        if dialog.result:
+            new_segment = dialog.result
+
+            # Calculate appropriate timestamps based on position
+            if after_index == -1:
+                # Insert at the beginning
+                if self.transcript_segments:
+                    new_segment['start'] = max(0, self.transcript_segments[0]['start'] - 5.0)
+                    new_segment['end'] = self.transcript_segments[0]['start']
+                else:
+                    new_segment['start'] = 0.0
+                    new_segment['end'] = 5.0
+                insert_position = 0
+            elif after_index >= len(self.transcript_segments) - 1:
+                # Insert at the end
+                prev_seg = self.transcript_segments[after_index]
+                new_segment['start'] = prev_seg['end']
+                new_segment['end'] = prev_seg['end'] + 5.0
+                insert_position = after_index + 1
+            else:
+                # Insert in the middle
+                prev_seg = self.transcript_segments[after_index]
+                next_seg = self.transcript_segments[after_index + 1]
+                new_segment['start'] = prev_seg['end']
+                new_segment['end'] = next_seg['start']
+                insert_position = after_index + 1
+
+            # Insert the new segment
+            self.transcript_segments.insert(insert_position, new_segment)
+            self._display_segments()
+            self._update_status(f"New segment inserted at position #{insert_position + 1}", 1.0)
+
     def _edit_segment(self, index):
         """Open segment editor dialog"""
         if index >= len(self.transcript_segments):
             return
-        
+
         # Get all unique speakers
         speakers = list(set(seg['speaker'] for seg in self.transcript_segments))
         speakers.sort()
-        
+
         # Add some default options
-        for default in ["Speaker 1", "Speaker 2", "Speaker 3", "Speaker 4", "Speaker 5", 
+        for default in ["Speaker 1", "Speaker 2", "Speaker 3", "Speaker 4", "Speaker 5",
                        "Interviewer", "Participant", "Researcher"]:
             if default not in speakers:
                 speakers.append(default)
-        
+
         dialog = SegmentEditorDialog(
             self,
             self.transcript_segments[index],
@@ -1776,15 +2132,15 @@ class TranscriptionApp(ctk.CTk):
             speakers
         )
         self.wait_window(dialog)
-        
+
         if dialog.result:
             action, data = dialog.result
-            
+
             if action == 'save':
                 self.transcript_segments[index] = data
                 self._display_segments()
                 self._update_status(f"Segment #{index + 1} updated", 1.0)
-                
+
             elif action == 'delete':
                 del self.transcript_segments[index]
                 self._display_segments()
